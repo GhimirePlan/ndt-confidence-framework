@@ -96,7 +96,7 @@ def test_cli_executes_sample_end_to_end(tmp_path: Path) -> None:
     assert "Containerlab" in result.stdout
     assert "Interactive map" in result.stdout
     assert str(output / "topology.html") in result.stdout
-    assert "Containerlab does not enforce them" in result.stderr
+    assert "Containerlab routers enforce ACLs on forwarded traffic with iptables" in result.stderr
 
 
 def test_cli_defaults_to_dist_without_visualization(

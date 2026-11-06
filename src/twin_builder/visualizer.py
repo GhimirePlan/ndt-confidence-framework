@@ -34,7 +34,7 @@ _HTML = """<!DOCTYPE html>
     <h1 id="heading">Network topology</h1>
     <p>Red box: router | Teal diamond: switch | Yellow circle: host</p>
     <p>Drag nodes, scroll to zoom, and hover for interface and ACL details.</p>
-    <p>Evidence view only. ACL enforcement is currently modeled in Batfish, not Containerlab.</p>
+    <p>Evidence view only. ACLs are modeled in Batfish and emulated with iptables on Containerlab routers.</p>
     <p id="status" role="status">Loading map. Internet access is required for Vis.js.</p>
   </header>
   <div id="network" aria-label="Interactive network topology"></div>

@@ -24,17 +24,39 @@ class IntentEvaluator:
     """Compile intents with :class:`IntentResolver` and check them with Batfish.
 
     ``verifier`` must already have the snapshot loaded (``load_snapshot``).
+    Evidence (and optionally a registry) can be given here or bound later with
+    :meth:`bind`, which lets one evaluator be reused across snapshots.
     """
 
     def __init__(
         self,
         verifier: TwinVerifier,
-        evidence: NetworkEvidence,
+        evidence: Optional[NetworkEvidence] = None,
         registry: Optional[EndpointGroupRegistry] = None,
     ) -> None:
         self.verifier = verifier
+        self.evidence: Optional[NetworkEvidence] = None
+        self._resolver: Optional[IntentResolver] = None
+        if evidence is not None:
+            self.bind(evidence, registry)
+        elif registry is not None:
+            raise ValueError("A registry needs evidence; pass evidence or call bind() later")
+
+    def bind(
+        self, evidence: NetworkEvidence, registry: Optional[EndpointGroupRegistry] = None
+    ) -> None:
+        """Use ``evidence`` (and ``registry``, else auto-discovered groups) from now on."""
         self.evidence = evidence
-        self.resolver = IntentResolver(registry, evidence, verifier)
+        self._resolver = IntentResolver(registry, evidence, self.verifier)
+
+    @property
+    def resolver(self) -> IntentResolver:
+        """Return the bound resolver; raise ``RuntimeError`` if no evidence is bound."""
+        if self._resolver is None:
+            raise RuntimeError(
+                "No evidence bound; pass evidence to IntentEvaluator or call bind()"
+            )
+        return self._resolver
 
     @property
     def registry(self) -> EndpointGroupRegistry:
@@ -165,7 +187,7 @@ class IntentEvaluator:
                 checks=[outcome],
             )
         if not loops:
-            routers = [node.name for node in self.evidence.nodes if node.kind == "router"]
+            routers = [node.name for node in self.resolver.evidence.nodes if node.kind == "router"]
             outcome = CheckOutcome(check=check, disposition="LOOP_FREE", passed=True)
             return IntentResult(
                 **base,

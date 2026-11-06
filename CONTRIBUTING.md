@@ -1,7 +1,7 @@
 # CONTRIBUTING.md
 
 Research prototype for a confidence-aware network digital twin (IOE Thapathali Campus case study).
-Pipeline: 01 evidence ingest → **02 twin builder** → **03 intent library** → 04 partial observability → 05 confidence → 06 probes → 07 fault localizer → 08 report. Only 02 and 03 are implemented. Do not scaffold the missing components or add their dependencies unasked.
+Pipeline: 01 evidence ingest → **02 twin builder** → **03 intent library** → 04 partial observability → 05 confidence → 06 probes → 07 fault localizer → 08 report. Only 02, 03, the **Verification Core** (`src/verification_core/`, slide 6), and the probe *runner* (`src/probing/runner.py`) are implemented. `src/probing/` is reserved for Component 06: put probe *selection* in `probing/selector.py`, never in the runner. Do not scaffold the missing components or add their dependencies unasked.
 
 - `docs/proposal.md` — research questions, fault classes, metrics, ethics (§11).
 - `docs/slides.md` — architecture and pipeline diagrams.
@@ -12,7 +12,7 @@ Pipeline: 01 evidence ingest → **02 twin builder** → **03 intent library** �
 - Single test: `.venv/bin/pytest tests/test_twin_builder.py::test_name -q`
 - There is no lint, format, typecheck, or CI config. Don't invent one.
 - `.venv/` is the working environment (Python 3.12). Dependencies are declared in `pyproject.toml` (`Jinja2`, `PyYAML`, `pydantic>=2`; dev extra `pytest`; optional `verify` extra `pybatfish`). `pybatfish` is imported lazily inside `verifier.py` only; nothing else may import it at module level.
-- CLI (`src/twin_builder/cli.py`, script `twin-builder`): `compile <json> [-o OUT] [--visualize]`, `verify <snapshot_dir> [--src-ip --dst-ip [--node | --evidence JSON]] [--host --port --network]`, `graph <clab_yaml>` (runs `sudo containerlab graph -t ...` via an argument list, never `shell=True`), `check-intents <snapshot_dir> <intents_json> [--evidence JSON] [--groups JSON] [--json-out FILE]`, `add-intent --intents JSON (--evidence JSON | --groups JSON)`. A bare `twin-builder <json>` is kept as an alias for `compile`.
+- CLI (`src/twin_builder/cli.py`, script `twin-builder`): `compile <json> [-o OUT] [--visualize]`, `verify <snapshot_dir> [--src-ip --dst-ip [--node | --evidence JSON]] [--host --port --network]`, `graph <clab_yaml>` (runs `sudo containerlab graph -t ...` via an argument list, never `shell=True`), `check-intents <snapshot_dir> <intents_json> [--evidence JSON] [--groups JSON] [--json-out FILE]`, `add-intent --intents JSON (--evidence JSON | --groups JSON)`, `verify-diff <base_snapshot> <candidate_snapshot> --intents JSON --evidence JSON [--candidate-evidence JSON] [--groups JSON] [--json-out FILE]` (exit 0 = SAFE, 1 = UNSAFE or Batfish error), `check-mismatch <snapshot_dir> <intents_json> --evidence JSON [--lab-name LAB] [--groups JSON] [--timeout S] [--sudo] [--json-out FILE]` (lab name defaults to the evidence name; exit 0 only if every probe ran and agreed). A bare `twin-builder <json>` is kept as an alias for `compile`.
 
 ## Architecture
 
@@ -35,6 +35,21 @@ Pipeline: 01 evidence ingest → **02 twin builder** → **03 intent library** �
 - `IntentResolver.resolve_intent` makes the src × dst Cartesian product; each source's start location is `TwinVerifier.resolve_start_location(<network address>)`, so subnets enter as `@enter(Router[Iface])` and `/32` hosts start at the host. Destination `any` becomes `0.0.0.0/0`; source `any` is rejected.
 - `IntentEvaluator` calls `TwinVerifier.test_trace(..., protocol=, dst_port=)` / `detect_loops()`. Status precedence per intent: any mismatch → FAILED, else any error → ERROR, else PASSED. Isolation is deliberately strict: only `DENIED` (filter drop) passes; blackholes such as `NO_ROUTE` fail with a "blocked, but not by an ACL/filter" hint. `verification_coverage` (V_q) = passed / total.
 - `add-intent` wizard logic lives in `intent_library/wizard.py` (injectable input/output); saves are atomic (`loader._save`).
+- `IntentEvaluator(verifier)` may be created without evidence and bound later with `bind(evidence, registry)`; evaluating while unbound raises `RuntimeError`.
+
+## Verification Core (slide 6)
+
+- `src/verification_core/` never re-implements evaluation: `VerificationCore.evaluate_suite` loads the snapshot (`TwinVerifier.load_snapshot`, parse summary kept in `load_summaries`), `bind`s the shared `IntentEvaluator`, and delegates. Imports of 02/03 go through `verification_core/_deps.py` (same layout shim as `intent_library/_twin.py`).
+- `differential_verify` evaluates baseline then candidate sequentially (Batfish snapshot names may collide; overwrite is safe because evaluation finishes first) with ONE registry (`registry` or auto-discovered from the baseline evidence). Intent change: PASSED→FAILED = `REGRESSION` (the only case counted in `regressions`); PASSED→ERROR = `ERROR` (deliberately not a regression, but still UNSAFE); verdict SAFE only if no regressions and all candidate intents PASSED. Flows are matched on (src, dst, protocol, port); `FlowDifference.is_regression` is flow-level.
+- `check_mismatch` picks the result's checks whose dst contains the probe destination (falls back to all checks, then to the aggregate disposition); predicted blocked + DELIVERED = `SECURITY_LEAK`, predicted ACCEPTED + not delivered = `SILENT_BLACKHOLE`; mixed/ERROR/loop predictions never mismatch and set `MismatchEvent.comparable=False` (shown as INCONCLUSIVE).
+- `verify_mismatch_live` evaluates in Batfish, runs each intent's `candidate_probe` through a `ProbeRunner` (default `ContainerlabProbeRunner(lab_name)`), and keeps `observations` / `probe_errors` on the core; a probe that cannot run (`ProbeExecutionError`) never aborts the others. `probing` imports `verification_core.schema`, so the core imports the runner lazily via `_deps.load_probe_runner()` — never at module level (circular import).
+- `tests/test_verification_core.py` uses `SnapshotSession`, whose traceroutes read the uploaded snapshot's real `R1-Core-Admin.cfg`, so differential tests exercise genuine Twin Builder output.
+
+## Probing runner (`src/probing/runner.py`)
+
+- `ContainerlabProbeRunner.execute_probe(CandidateProbe)` runs `docker exec clab-<lab>-<node> ping -c 1 -W 1 | nc -zv -w 1 <ip> <port> | traceroute -n -q 1 -w 1 -m 5` as an argument list (never a shell) and returns a `ProbeObservation` (`source="containerlab"`). `run=` injects a fake `subprocess.run` for tests.
+- Disposition mapping: success → DELIVERED; TCP "Connection refused" → DELIVERED (the network delivered the SYN; Batfish models the network, not listening services); "unreachable"/"no route" → NO_ROUTE; "prohibited"/"not permitted" → DENIED; silent loss (iptables DROP) → TIMEOUT. TIMEOUT and DENIED both count as "blocked" in `check_mismatch`.
+- Docker/container/tool failures (FileNotFoundError, "No such container", exit 126/127, socket permission) raise `ProbeExecutionError` instead of producing a fake observation.
 
 ## Containerlab / FRR mapping quirks
 
@@ -42,7 +57,8 @@ Pipeline: 01 evidence ingest → **02 twin builder** → **03 intent library** �
 - `switch` → clab `kind: bridge`, no image, no exec commands.
 - `host` → `alpine:latest`, clab kind `linux`, with `exec:` `ip` commands for addressing/routes.
 - Container interface names: linked interfaces become `eth1..N` in link iteration order, `Loopback*` → `lo`, remaining interfaces become dummy `ethN`. FRR configs are emitted for routers only.
-- Batfish config: Cisco IOS syntax with netmask, wildcard masks, and `router ospf 1`. FRR config: CIDR with `network <prefix> area <id>`. ACLs render only in the Batfish snapshot.
+- Batfish config: Cisco IOS syntax with netmask, wildcard masks, and `router ospf 1`. FRR config: CIDR with `network <prefix> area <id>`.
+- ACLs are also enforced in Containerlab (routers only), built by `_router_firewall_context` + `containerlab.yml.j2`: the router `exec:` first installs iptables if missing (the `frrouting/frr:v8.5.2` APK has no iptables), then each *applied* ACL becomes chain `ACL_<name>` (hash-shortened to ≤28 chars) with rules in declared order (`deny` → `DROP`, `permit` → `RETURN` so an egress ACL still applies), a final implicit `-j DROP`, and `iptables -A FORWARD -i|-o <ethN> -j ACL_<name>` bindings. Only transit (FORWARD) traffic is filtered. `tests/test_prober_and_clab_acls.py` replays rendered rules through a small iptables simulator — keep it passing when changing the translation.
 
 ## Testing quirks
 

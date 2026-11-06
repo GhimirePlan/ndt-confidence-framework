@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 from ipaddress import IPv4Interface, ip_interface, ip_network
 import json
 from pathlib import Path
@@ -292,6 +293,9 @@ class TwinBuilder:
                 "is_router": node.kind == "router",
                 "has_image": node.kind != "switch",
                 "exec_commands": commands,
+                "firewall": TwinBuilder._router_firewall_context(
+                    node, interface_names[node.name]
+                ),
             }
             nodes.append(item)
 
@@ -309,3 +313,68 @@ class TwinBuilder:
             for link in evidence.links
         ]
         return {"name": evidence.name, "nodes": nodes, "links": links}
+
+    @staticmethod
+    def _router_firewall_context(
+        node: Node, interface_names: dict[str, str]
+    ) -> dict[str, list[dict[str, object]]]:
+        """Describe applied ACLs as iptables chains plus FORWARD-chain bindings.
+
+        Each applied ACL becomes one chain (rules in declared order, so first match
+        wins). Ingress ACLs bind with ``-i <device>``, egress with ``-o <device>``.
+        Only routers get chains; unapplied ACLs are skipped, as on a real device.
+        """
+        if node.kind != "router":
+            return {"chains": [], "bindings": []}
+        bindings: list[dict[str, object]] = []
+        applied: list[str] = []
+        for interface in node.interfaces:
+            for flag, acl_name in (
+                ("-i", interface.applied_ingress_acl),
+                ("-o", interface.applied_egress_acl),
+            ):
+                if acl_name is None:
+                    continue
+                if acl_name not in applied:
+                    applied.append(acl_name)
+                bindings.append(
+                    {
+                        "flag": flag,
+                        "device": interface_names[interface.name],
+                        "chain": _iptables_chain_name(acl_name),
+                    }
+                )
+        acls = {acl.name: acl for acl in node.acls}
+        chains = [
+            {
+                "name": _iptables_chain_name(acl_name),
+                "rules": [
+                    {
+                        "action": rule.action,
+                        "protocol": rule.protocol,
+                        "source": _iptables_address(rule.source),
+                        "destination": _iptables_address(rule.destination),
+                        "port": rule.port,
+                    }
+                    for rule in acls[acl_name].rules
+                ],
+            }
+            for acl_name in applied
+        ]
+        return {"chains": chains, "bindings": bindings}
+
+
+_IPTABLES_CHAIN_MAX = 28
+
+
+def _iptables_chain_name(acl_name: str) -> str:
+    """Return ``ACL_<name>``, shortened with a stable hash to fit iptables' 28-char limit."""
+    name = f"ACL_{acl_name}"
+    if len(name) <= _IPTABLES_CHAIN_MAX:
+        return name
+    digest = hashlib.sha1(acl_name.encode("utf-8")).hexdigest()[:8]
+    return f"ACL_{acl_name[:14]}_{digest}"
+
+
+def _iptables_address(address: str) -> str:
+    return "any" if address == "any" else str(ip_network(address, strict=False))

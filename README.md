@@ -40,6 +40,7 @@ The framework is organized into 8 modular components:
 - **01 Evidence Ingestor:** Parses heterogeneous configs and telemetry into a unified Network Evidence graph.
 - **02 Twin Builder (`src/twin_builder/` - implemented):** Compiles evidence into Batfish snapshots, Containerlab topologies (FRRouting + Linux containers), and interactive visualizations.
 - **03 Intent Library (`src/intent_library/` - implemented):** Declarative reachability, isolation, service-access, and loop-freedom intents over endpoint groups, verified against the twin with Batfish.
+- **Verification Core (`src/verification_core/` - implemented):** Differential baseline-vs-candidate intent checks (SAFE/UNSAFE with regressions) and twin-vs-observation mismatch detection.
 - **04 Partial-Observability Generator:** Controlled injection of topological missingness and telemetry staleness.
 - **05 Confidence Engine:** Calibrates confidence scores for twin query answers under missing evidence.
 - **06 Probe Selector:** Information-theoretic selection of active probes under budget constraints.
@@ -198,6 +199,89 @@ The wizard lists the groups as `[1] students`, `[2] exam_db`, and so on. It then
 - the severity.
 
 It appends the validated intent to the suite and saves the file.
+
+---
+
+## Verification Core: Differential Checks
+
+The Verification Core (slide 6) compares a **baseline** snapshot with a **candidate** change.
+It does not re-implement intent evaluation: it calls the Intent Library's `IntentEvaluator` on
+each snapshot and compares the two results.
+
+```bash
+twin-builder compile examples/thapathali_complex.json -o dist/baseline
+twin-builder compile my_change.json -o dist/candidate
+twin-builder verify-diff dist/baseline/batfish_snapshot dist/candidate/batfish_snapshot \
+  --intents examples/thapathali_intents.json --evidence dist/baseline/evidence.json \
+  --candidate-evidence dist/candidate/evidence.json --json-out dist/diff_report.json
+```
+
+How the comparison works:
+- **Same groups on both sides.** Both snapshots use one endpoint-group registry: `--groups`, or
+  groups auto-discovered from the baseline evidence. Both runs therefore check the same flows.
+- **Each intent is classified:**
+  - `UNCHANGED`: passes in both;
+  - `REGRESSION`: PASSED in the baseline, FAILED in the candidate;
+  - `FIXED`: failing in the baseline, PASSED in the candidate;
+  - `STILL_FAILING`: FAILED in both;
+  - `ERROR`: could not be evaluated, for example because the candidate topology no longer
+    contains the source subnet.
+- **Changed flows are explained.** For example: *"Isolation breached: 10.0.10.0/24 ->
+  10.0.20.10/32 was DENIED by SECURITY_POLICY_CORE in baseline but is ACCEPTED in candidate."*
+- **The verdict is SAFE only when** there are no regressions **and** every candidate intent is
+  PASSED.
+
+The terminal table shows regressions in red when colour is available; set `NO_COLOR` to disable
+it. It ends with one of these badges:
+- `[SAFE TO DEPLOY]` (exit code 0);
+- `[UNSAFE: REGRESSIONS DETECTED]` (exit code 1);
+- `[UNSAFE: INTENTS NOT PASSING]` (exit code 1): no regressions, but the candidate still fails or
+  errors on some intents.
+
+`--candidate-evidence` is only needed when the change alters topology or addressing.
+
+### Observation mismatch: Batfish theory vs. Containerlab reality
+
+`VerificationCore.check_mismatch(intent_result, probe_observation)` compares the twin's prediction
+for a flow with a `ProbeObservation` from Containerlab, an authorised read-only campus probe, or a
+mock:
+
+| Twin predicts | Probe observes | Result |
+|---|---|---|
+| `DENIED` / `NO_ROUTE` / other blocked | `DELIVERED` | `SECURITY_LEAK` |
+| `ACCEPTED` | `DENIED` / `TIMEOUT` / `NO_ROUTE` | `SILENT_BLACKHOLE` |
+| Same outcome class | Same outcome class | No mismatch |
+
+The `MismatchEvent` carries the intent's dependency cone and a suspected cause. These are the
+inputs the Fault Localizer (Component 07) will use.
+
+To run this against a **deployed** lab, use `check-mismatch`. It runs each intent's
+`candidate_probe` inside the lab containers:
+
+```bash
+sudo containerlab deploy -t dist/containerlab/thapathali-campus-core.clab.yml
+twin-builder check-mismatch dist/batfish_snapshot examples/thapathali_intents.json \
+  --evidence dist/evidence.json        # --lab-name defaults to the evidence name
+```
+
+The output is a table of `INTENT | PROBE | BATFISH THEORY | CONTAINERLAB REALITY | STATUS`:
+- **Status** is `AGREEMENT`, `MISMATCH (type)`, `INCONCLUSIVE` or `PROBE ERROR`.
+- **Exit code** is 0 only when every probe ran and agreed.
+- **Probe execution** is done by `probing.ContainerlabProbeRunner` with `docker exec`:
+  - `ping` for `icmp` probes;
+  - `nc -z` for `tcp_syn` probes (`Connection refused` counts as delivered: the network carried
+    the packet, and Batfish models the network, not listening services);
+  - `traceroute` for `traceroute` probes.
+- **Docker permissions:** pass `--sudo` if your user can't run `docker`.
+
+For the two sides to be comparable, Containerlab routers **enforce the same ACLs** as Batfish:
+- **Translation:** `compile` translates each applied ACL into an `iptables` chain in the router's
+  `exec:` block. Rules keep their declared order, so the first match wins, and each chain ends
+  with Cisco's implicit deny.
+- **Binding:** chains are attached with `FORWARD -i/-o <interface>`.
+- **Scope:** only transit traffic is filtered.
+- **Installation:** the FRR image doesn't ship `iptables`, so it is installed with `apk` at deploy
+  time. This needs network access from the lab.
 
 ---
 

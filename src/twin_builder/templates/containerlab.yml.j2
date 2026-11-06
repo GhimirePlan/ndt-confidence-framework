@@ -12,11 +12,32 @@ topology:
         - {{ ("clab-configs/" ~ node.name ~ "/frr.conf:/etc/frr/frr.conf") | yaml_quote }}
         - {{ ("clab-configs/" ~ node.name ~ "/daemons:/etc/frr/daemons") | yaml_quote }}
 {% endif %}
-{% if node.exec_commands %}
+{% if node.exec_commands or node.firewall.chains %}
       exec:
 {% for command in node.exec_commands %}
         - {{ command | yaml_quote }}
 {% endfor %}
+{% if node.firewall.chains %}
+{# The FRR image ships without iptables; install it only if missing. #}
+        - {{ "sh -c 'command -v iptables >/dev/null 2>&1 || apk add --no-cache iptables'" | yaml_quote }}
+{% for chain in node.firewall.chains %}
+        - {{ ("iptables -N " ~ chain.name) | yaml_quote }}
+{% for rule in chain.rules %}
+{# deny -> DROP; permit -> RETURN so a packet still meets the egress ACL of its outbound interface. #}
+        - {{ ("iptables -A " ~ chain.name
+              ~ ((" -p " ~ rule.protocol) if rule.protocol != "ip" else "")
+              ~ ((" -s " ~ rule.source) if rule.source != "any" else "")
+              ~ ((" -d " ~ rule.destination) if rule.destination != "any" else "")
+              ~ ((" --dport " ~ rule.port) if rule.port is not none else "")
+              ~ (" -j DROP" if rule.action == "deny" else " -j RETURN")) | yaml_quote }}
+{% endfor %}
+{# Cisco ACLs end with an implicit "deny ip any any". #}
+        - {{ ("iptables -A " ~ chain.name ~ " -j DROP") | yaml_quote }}
+{% endfor %}
+{% for binding in node.firewall.bindings %}
+        - {{ ("iptables -A FORWARD " ~ binding.flag ~ " " ~ binding.device ~ " -j " ~ binding.chain) | yaml_quote }}
+{% endfor %}
+{% endif %}
 {% endif %}
 {% endfor %}
 {% if links %}

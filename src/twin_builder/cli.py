@@ -8,6 +8,10 @@ Subcommands::
     twin-builder check-intents <snapshot_dir> <intents_file> [--evidence JSON]
         [--groups JSON] [--json-out REPORT]
     twin-builder add-intent --intents <intents_file> --evidence <json> [--groups JSON]
+    twin-builder verify-diff <base_snapshot> <candidate_snapshot> --intents <intents_file>
+        --evidence <json> [--candidate-evidence JSON] [--groups JSON] [--json-out REPORT]
+    twin-builder check-mismatch <snapshot_dir> <intents_file> --evidence <json>
+        [--lab-name LAB] [--groups JSON] [--timeout S] [--sudo] [--json-out REPORT]
 
 For backward compatibility, ``twin-builder <input_json> ...`` is treated as
 ``compile``.
@@ -17,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import json
 import os
 from pathlib import Path
 import shutil
@@ -44,6 +49,8 @@ if __package__ and "." in __package__:
         run_add_intent_wizard,
         save_intent_suite,
     )
+    from ..verification_core import DifferentialReport, MismatchEvent, VerificationCore
+    from ..probing import ContainerlabProbeRunner
 else:
     from intent_library import (  # type: ignore[no-redef]
         EndpointGroupRegistry,
@@ -58,9 +65,26 @@ else:
         run_add_intent_wizard,
         save_intent_suite,
     )
+    from verification_core import (  # type: ignore[no-redef]
+        DifferentialReport,
+        MismatchEvent,
+        VerificationCore,
+    )
+    from probing import ContainerlabProbeRunner  # type: ignore[no-redef]
 
-_COMMANDS = ("compile", "verify", "graph", "check-intents", "add-intent")
+_COMMANDS = (
+    "compile",
+    "verify",
+    "graph",
+    "check-intents",
+    "add-intent",
+    "verify-diff",
+    "check-mismatch",
+)
 EVIDENCE_FILENAME = "evidence.json"
+_RED = "\033[1;31m"
+_GREEN = "\033[1;32m"
+_RESET = "\033[0m"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -172,6 +196,63 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     add_parser.add_argument("--groups", type=Path, help="Endpoint group JSON to choose from")
     add_parser.set_defaults(handler=_run_add_intent, parser=add_parser)
+
+    diff_parser = subparsers.add_parser(
+        "verify-diff",
+        help="Compare a candidate snapshot with a baseline against an intent suite",
+        description=(
+            "Evaluate an intent suite on a baseline and a candidate snapshot, report "
+            "regressions and changed flows, and decide SAFE or UNSAFE."
+        ),
+    )
+    diff_parser.add_argument("base_snapshot", type=Path, help="Baseline snapshot directory")
+    diff_parser.add_argument("candidate_snapshot", type=Path, help="Candidate snapshot directory")
+    diff_parser.add_argument("--intents", type=Path, required=True, help="Intent suite JSON file")
+    diff_parser.add_argument(
+        "--evidence", type=Path, required=True, help="Evidence JSON describing the baseline"
+    )
+    diff_parser.add_argument(
+        "--candidate-evidence",
+        type=Path,
+        help="Evidence JSON describing the candidate (default: same as --evidence)",
+    )
+    diff_parser.add_argument(
+        "--groups",
+        type=Path,
+        help="Endpoint group JSON (default: auto-discover from the baseline evidence)",
+    )
+    diff_parser.add_argument("--json-out", type=Path, help="Also write the report as JSON")
+    _add_batfish_arguments(diff_parser)
+    diff_parser.set_defaults(handler=_run_verify_diff, parser=diff_parser)
+
+    mismatch_parser = subparsers.add_parser(
+        "check-mismatch",
+        help="Compare Batfish predictions with probes run in a deployed Containerlab lab",
+        description=(
+            "Evaluate intents in Batfish, run each intent's candidate_probe inside the "
+            "deployed Containerlab lab with 'docker exec', and report agreement or mismatch."
+        ),
+    )
+    mismatch_parser.add_argument("snapshot_dir", type=Path, help="Snapshot directory")
+    mismatch_parser.add_argument("intents_file", type=Path, help="Intent suite JSON file")
+    mismatch_parser.add_argument(
+        "--evidence", type=Path, required=True, help="Evidence JSON the lab was compiled from"
+    )
+    mismatch_parser.add_argument(
+        "--groups", type=Path, help="Endpoint group JSON (default: auto-discover from evidence)"
+    )
+    mismatch_parser.add_argument(
+        "--lab-name", help="Containerlab lab name (default: the evidence name)"
+    )
+    mismatch_parser.add_argument(
+        "--timeout", type=float, default=2.0, help="Seconds allowed per probe (default: 2)"
+    )
+    mismatch_parser.add_argument(
+        "--sudo", action="store_true", help="Run 'sudo docker' instead of 'docker'"
+    )
+    mismatch_parser.add_argument("--json-out", type=Path, help="Also write the events as JSON")
+    _add_batfish_arguments(mismatch_parser)
+    mismatch_parser.set_defaults(handler=_run_check_mismatch, parser=mismatch_parser)
     return parser
 
 
@@ -218,7 +299,8 @@ def _run_compile(arguments: argparse.Namespace, parser: argparse.ArgumentParser)
         print(f"  Interactive map  : {html_path}")
     if any(node.acls for node in evidence.nodes):
         print(
-            "Note: ACLs are rendered only for Batfish; Containerlab does not enforce them.",
+            "Note: Containerlab routers enforce ACLs on forwarded traffic with iptables, "
+            "installed via apk at deploy time (needs network access in the lab).",
             file=sys.stderr,
         )
     return 0
@@ -436,6 +518,247 @@ def _run_add_intent(arguments: argparse.Namespace, parser: argparse.ArgumentPars
             "groups file whose group names or aliases include these names)."
         )
     return 0
+
+
+def _run_verify_diff(arguments: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    evidence = _load_snapshot_evidence(arguments.evidence, None, parser, "")
+    candidate_evidence = (
+        _load_snapshot_evidence(arguments.candidate_evidence, None, parser, "")
+        if arguments.candidate_evidence is not None
+        else None
+    )
+    try:
+        suite = load_intent_suite(arguments.intents)
+        registry = load_group_registry(arguments.groups) if arguments.groups else None
+    except (OSError, UnicodeError, ValueError) as error:
+        parser.exit(2, f"{parser.prog}: error: cannot load intents or groups: {error}\n")
+    try:
+        verifier = TwinVerifier(host=arguments.host, port=arguments.port)
+    except ValueError as error:
+        parser.error(str(error))
+
+    core = VerificationCore(verifier, network_name=arguments.network)
+    try:
+        report = core.differential_verify(
+            arguments.base_snapshot,
+            arguments.candidate_snapshot,
+            suite,
+            evidence,
+            registry,
+            candidate_evidence=candidate_evidence,
+        )
+    except VerificationError as error:
+        print(f"{parser.prog}: error: {error}", file=sys.stderr)
+        return 1
+
+    groups_source = arguments.groups or f"auto-discovered from {evidence.name}"
+    print(f"Differential verification of {suite.name} v{suite.version} (groups: {groups_source})")
+    for label, snapshot in (
+        ("Baseline ", report.baseline_snapshot),
+        ("Candidate", report.candidate_snapshot),
+    ):
+        summary = core.load_summaries[snapshot]
+        problems = len(summary["errors"])
+        status = "parse OK" if summary["ok"] else f"{problems} parse error(s)"
+        print(f"  {label}: {snapshot} ({status})")
+    _print_differential_report(report, _use_color())
+    if arguments.json_out is not None:
+        try:
+            arguments.json_out.parent.mkdir(parents=True, exist_ok=True)
+            arguments.json_out.write_text(
+                report.model_dump_json(indent=2) + "\n", encoding="utf-8"
+            )
+        except OSError as error:
+            print(f"{parser.prog}: error: cannot write report: {error}", file=sys.stderr)
+            return 1
+        print(f"JSON report: {arguments.json_out}")
+    return 0 if report.verdict == "SAFE" else 1
+
+
+def _run_check_mismatch(arguments: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    evidence = _load_snapshot_evidence(arguments.evidence, None, parser, "")
+    try:
+        suite = load_intent_suite(arguments.intents_file)
+        registry = load_group_registry(arguments.groups) if arguments.groups else None
+    except (OSError, UnicodeError, ValueError) as error:
+        parser.exit(2, f"{parser.prog}: error: cannot load intents or groups: {error}\n")
+    if arguments.timeout <= 0:
+        parser.error("--timeout must be positive")
+    lab_name = arguments.lab_name or evidence.name
+    try:
+        verifier = TwinVerifier(host=arguments.host, port=arguments.port)
+        runner = ContainerlabProbeRunner(
+            lab_name, docker_command=("sudo", "docker") if arguments.sudo else ("docker",)
+        )
+    except ValueError as error:
+        parser.error(str(error))
+
+    core = VerificationCore(verifier, network_name=arguments.network)
+    try:
+        events = core.verify_mismatch_live(
+            arguments.snapshot_dir,
+            suite,
+            evidence,
+            lab_name,
+            registry,
+            probe_runner=runner,
+            timeout=arguments.timeout,
+        )
+    except VerificationError as error:
+        print(f"{parser.prog}: error: {error}", file=sys.stderr)
+        return 1
+
+    print(f"Twin-vs-lab check of {suite.name}")
+    print(f"  Batfish snapshot : {arguments.snapshot_dir}")
+    print(f"  Containerlab lab : {lab_name} (containers clab-{lab_name}-<node>)")
+    _print_mismatch_table(suite, core, events, _use_color())
+    if arguments.json_out is not None:
+        payload = {
+            "lab_name": lab_name,
+            "events": [event.model_dump(mode="json") for event in events],
+            "observations": {
+                key: value.model_dump(mode="json") for key, value in core.observations.items()
+            },
+            "probe_errors": core.probe_errors,
+        }
+        try:
+            arguments.json_out.parent.mkdir(parents=True, exist_ok=True)
+            arguments.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        except OSError as error:
+            print(f"{parser.prog}: error: cannot write report: {error}", file=sys.stderr)
+            return 1
+        print(f"JSON report: {arguments.json_out}")
+    mismatches = sum(event.mismatch_detected for event in events)
+    return 0 if mismatches == 0 and not core.probe_errors else 1
+
+
+def _mismatch_status(event: MismatchEvent) -> str:
+    if event.mismatch_detected:
+        return f"MISMATCH ({event.mismatch_type})"
+    return "AGREEMENT" if event.comparable else "INCONCLUSIVE"
+
+
+def _print_mismatch_table(
+    suite: IntentSuite, core: VerificationCore, events: list[MismatchEvent], color: bool
+) -> None:
+    headers = ("INTENT", "PROBE", "BATFISH THEORY", "CONTAINERLAB REALITY", "STATUS")
+    by_intent = {event.intent_id: event for event in events}
+    rows: list[tuple[tuple[str, ...], bool, Optional[str]]] = []
+    skipped: list[str] = []
+    for intent in suite.intents:
+        probe = intent.candidate_probe
+        if probe is None:
+            skipped.append(intent.id)
+            continue
+        label = f"{probe.probe_type} {probe.source_node}->{probe.destination_ip}"
+        if probe.destination_port is not None:
+            label += f":{probe.destination_port}"
+        event = by_intent.get(intent.id)
+        if event is None:
+            error = core.probe_errors.get(intent.id, "probe did not run")
+            rows.append(((intent.id, label, "-", "-", "PROBE ERROR"), True, error))
+            continue
+        detail = event.suspected_cause if event.mismatch_detected or not event.comparable else None
+        rows.append(
+            (
+                (
+                    intent.id,
+                    label,
+                    event.theoretical_disposition,
+                    event.observed_disposition,
+                    _mismatch_status(event),
+                ),
+                event.mismatch_detected,
+                detail,
+            )
+        )
+    widths = [
+        max(len(header), *(len(cells[index]) for cells, _, _ in rows)) if rows else len(header)
+        for index, header in enumerate(headers)
+    ]
+    print()
+    print("  " + "  ".join(header.ljust(width) for header, width in zip(headers, widths)))
+    print("  " + "  ".join("-" * width for width in widths))
+    for cells, highlight, detail in rows:
+        line = "  " + "  ".join(cell.ljust(width) for cell, width in zip(cells, widths)).rstrip()
+        print(_paint(line, _RED, color and highlight))
+        if detail:
+            print(f"      {detail}")
+    if skipped:
+        print(f"\nSkipped (no candidate_probe): {', '.join(skipped)}")
+    agreements = sum(event.comparable and not event.mismatch_detected for event in events)
+    mismatches = sum(event.mismatch_detected for event in events)
+    inconclusive = sum(not event.comparable for event in events)
+    print(
+        f"\nProbes: {len(rows)} | agreement {agreements} | mismatch {mismatches} | "
+        f"inconclusive {inconclusive} | errors {len(core.probe_errors)}"
+    )
+    if mismatches:
+        print(_paint("[MISMATCH: TWIN AND LAB DISAGREE]", _RED, color))
+    elif core.probe_errors:
+        print(_paint("[INCOMPLETE: SOME PROBES FAILED TO RUN]", _RED, color))
+    else:
+        print(_paint("[AGREEMENT: TWIN MATCHES LAB]", _GREEN, color))
+
+
+def _use_color() -> bool:
+    return sys.stdout.isatty() and "NO_COLOR" not in os.environ
+
+
+def _paint(text: str, color: str, enabled: bool) -> str:
+    return f"{color}{text}{_RESET}" if enabled else text
+
+
+def _print_differential_report(report: DifferentialReport, color: bool) -> None:
+    headers = ("ID", "SEVERITY", "BASELINE", "CANDIDATE", "CHANGE", "NAME")
+    rows = [
+        (
+            item.intent_id,
+            item.severity.value if item.severity else "-",
+            item.baseline_status.value,
+            item.candidate_status.value,
+            item.change,
+            item.name,
+        )
+        for item in report.intent_comparisons
+    ]
+    widths = [
+        max(len(header), *(len(row[index]) for row in rows)) if rows else len(header)
+        for index, header in enumerate(headers)
+    ]
+    print()
+    print("  " + "  ".join(header.ljust(width) for header, width in zip(headers, widths)))
+    print("  " + "  ".join("-" * width for width in widths))
+    for item, row in zip(report.intent_comparisons, rows):
+        line = "  " + "  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
+        print(_paint(line, _RED, color and item.change == "REGRESSION"))
+
+    if report.flow_differences:
+        print(f"\nChanged flows ({len(report.flow_differences)}):")
+        for difference in report.flow_differences:
+            marker = "REGRESSION" if difference.is_regression else "changed"
+            line = (
+                f"  [{marker}] {difference.intent_id}: {difference.src_ip} -> "
+                f"{difference.dst_ip}: {difference.baseline_action} -> "
+                f"{difference.candidate_action}"
+            )
+            print(_paint(line, _RED, color and difference.is_regression))
+            print(f"      {difference.explanation}")
+
+    print(
+        f"\nIntents checked: {report.total_intents_checked} | "
+        f"Regressions: {report.regressions_count}"
+        + (f" ({', '.join(report.regressions)})" if report.regressions else "")
+    )
+    if report.verdict == "SAFE":
+        print(_paint("[SAFE TO DEPLOY]", _GREEN, color) + f" {report.summary}")
+    else:
+        badge = (
+            "[UNSAFE: REGRESSIONS DETECTED]"
+            if report.regressions_count
+            else "[UNSAFE: INTENTS NOT PASSING]"
+        )
+        print(_paint(badge, _RED, color) + f" {report.summary}")
 
 
 def _print_parse_summary(summary: dict[str, Any]) -> None:

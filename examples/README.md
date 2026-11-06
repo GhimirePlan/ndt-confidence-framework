@@ -79,8 +79,13 @@ Linux host with Containerlab installed; it reads only the local topology file.
 - The distribution switch is an untagged shared bridge, not a VLAN-isolated
   production switch. The two IP subnets share Layer 2. This example does not
   claim VLAN isolation or protection against endpoints changing their address.
-- ACLs are rendered **only in Batfish**; FRR/Containerlab ACL enforcement is not
-  implemented. The map shows supplied evidence, not measured forwarding results.
+- ACLs are modelled in Batfish **and** emulated on Containerlab routers with
+  `iptables`. Each applied ACL becomes a chain with its rules in order and a final
+  implicit `DROP`, bound to the `FORWARD` chain with `-i`/`-o <device>`. Only
+  forwarded (transit) traffic is filtered; traffic to or from the router itself is
+  not. The FRR image has no `iptables`, so the router's `exec:` installs it with
+  `apk` at deploy time, which needs network access from the lab. The map shows
+  supplied evidence, not measured forwarding results.
 - `compile` only generates files; `verify` and `graph` only use local Batfish
   and Containerlab tooling. The CLI does not start Batfish, create the
   Containerlab host bridge, deploy containers, or contact campus devices.
